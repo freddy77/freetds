@@ -247,6 +247,7 @@ pool_reset_member(TDS_POOL * pool, TDS_POOL_MEMBER * pmbr)
 		if (!tds->conn->env.database)
 			goto failure;
 	}
+	// TODO assign to a waiting user if possible
 	return;
 
 failure:
