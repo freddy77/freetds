@@ -186,15 +186,32 @@ test_defaults(void)
 	assert(strcmp(read_back("#defaults where i = 9 and dt is not null and d = 1.25 and n = 2.50 and x = 43"), "43") == 0);
 	assert(strcmp(read_back("#defaults where i = 7 and dt is not null and d = 1.25 and n = 2.50 and x = 45"), "45") == 0);
 
-	/* A NOT NULL INT without a default is still checked by the client. */
+	/* Like MS: a NOT NULL INT without a default is checked by the server. */
 	assert(bcp_init(dbproc, "#defaults", NULL, NULL, DB_IN) == SUCCEED);
 	assert(bcp_bind(dbproc, (BYTE *) &i, 0, -1, NULL, 0, SYBINT4, 1) == SUCCEED);
-	msgno = SYBEBCNN;
+	assert(bcp_sendrow(dbproc) == SUCCEED);
+	msgno = 515;
 	dbsetuserdata(dbproc, (BYTE *) &msgno);
-	assert(bcp_sendrow(dbproc) == FAIL);
+	assert(bcp_done(dbproc) == -1);
 	dbsetuserdata(dbproc, NULL);
 	assert(msgno == 0);
-	assert(bcp_done(dbproc) == 0);
+
+	/* Like MS: the error fails the whole batch, good rows included. */
+	assert(bcp_init(dbproc, "#defaults", NULL, NULL, DB_IN) == SUCCEED);
+	assert(bcp_bind(dbproc, (BYTE *) &x, 0, -1, NULL, 0, SYBINT4, 2) == SUCCEED);
+	x = 100;
+	assert(bcp_sendrow(dbproc) == SUCCEED);
+	assert(bcp_collen(dbproc, 0, 2) == SUCCEED);
+	assert(bcp_sendrow(dbproc) == SUCCEED);
+	assert(bcp_collen(dbproc, sizeof(x), 2) == SUCCEED);
+	x = 101;
+	assert(bcp_sendrow(dbproc) == SUCCEED);
+	msgno = 515;
+	dbsetuserdata(dbproc, (BYTE *) &msgno);
+	assert(bcp_done(dbproc) == -1);
+	dbsetuserdata(dbproc, NULL);
+	assert(msgno == 0);
+	assert(strcmp(read_back("#defaults where x >= 100"), "none") == 0);
 
 	/* KEEP_NULLS must leave the NOT NULL check to SQL Server. */
 	x = 44;
@@ -387,7 +404,7 @@ TEST_MAIN()
 		for (i = 0; i < TDS_VECTOR_SIZE(non_ascii_tests); ++i)
 			test(&non_ascii_tests[i]);
 
-	if (dbtds(dbproc) >= DBTDS_7_2)
+	if (dbtds(dbproc) >= DBTDS_7_1)
 		test_defaults();
 
 	/* only Microsoft stores NVARCHAR as UTF-16 */
