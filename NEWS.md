@@ -7,6 +7,9 @@ User visible (not in a particular order):
   - Let SQL Server apply column defaults to NULL or omitted values of
     `NOT NULL` fixed-size columns (`INT`, `DATETIME`, `BIT` and similar) in
     bulk copy; they were refused on the client (error 20073 in DB-Library).
+    As with Microsoft drivers, a NULL for a `NOT NULL` column without a
+    default is now rejected by the server (error 515) when the batch is
+    sent, failing the whole batch, instead of failing the single row.
 - DB-Library:
   - Add `DBSETLCHARCONV` to convert data between client and server character
     sets. It affects all data using TDS 5.0 (Sybase) and character data passed
