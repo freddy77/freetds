@@ -6,6 +6,8 @@
  */
 #include "common.h"
 
+#include <assert.h>
+
 #include <bkpublic.h>
 
 #define ALL_TESTS \
@@ -16,6 +18,7 @@
 	TEST(ct_send) \
 	TEST(ct_cmd_drop) \
 	TEST(ct_results_error) \
+	TEST(ct_describe) \
 	TEST(cs_config) \
 	TEST(blk_init) \
 	TEST(blk_bind) \
@@ -383,6 +386,55 @@ test_ct_results_error(void)
 		fprintf(stderr, "ct_results() unexpected return %d.\n", (int) ret);
 		exit(1);
 	}
+}
+
+/* ct_describe should fail with a proper error if there are no results */
+static void
+test_ct_describe(void)
+{
+	CS_COMMAND *cmd;
+	CS_DATAFMT datafmt;
+	CS_INT result_type;
+	CS_INT count;
+
+	memset(&datafmt, 0, sizeof(datafmt));
+	check_call(ct_cmd_alloc, (conn, &cmd));
+
+	/* idle */
+	check_fail(ct_describe, (cmd, 1, &datafmt));
+	check_last_message(CTMSG_CLIENT2, 0x0101019b, "is idle");
+
+	/* not sent */
+	check_call(ct_command, (cmd, CS_LANG_CMD, "select 1 as a", CS_NULLTERM, CS_UNUSED));
+	check_fail(ct_describe, (cmd, 1, &datafmt));
+	check_last_message(CTMSG_CLIENT2, 0x0101019c, "initialized but not sent");
+
+	/* sent, but ct_results not called */
+	check_call(ct_send, (cmd));
+	check_fail(ct_describe, (cmd, 1, &datafmt));
+	check_last_message(CTMSG_CLIENT2, 0x0101019d, "until ct_results() has been called");
+
+	check_call(ct_results, (cmd, &result_type));
+	assert(result_type == CS_ROW_RESULT);
+	check_call(ct_describe, (cmd, 1, &datafmt));
+	assert(strcmp(datafmt.name, "a") == 0);
+
+	/* wrong column */
+	check_fail(ct_describe, (cmd, 0, &datafmt));
+	check_last_message(CTMSG_CLIENT2, 0x01010105, "value of 0 given for parameter item");
+	check_fail(ct_describe, (cmd, 2, &datafmt));
+	check_last_message(CTMSG_CLIENT2, 0x01010105, "value of 2 given for parameter item");
+
+	while (ct_fetch(cmd, CS_UNUSED, CS_UNUSED, CS_UNUSED, &count) == CS_SUCCEED)
+		continue;
+	while (ct_results(cmd, &result_type) == CS_SUCCEED)
+		continue;
+
+	/* completed */
+	check_fail(ct_describe, (cmd, 1, &datafmt));
+	check_last_message(CTMSG_CLIENT2, 0x0101019b, "is idle");
+
+	check_call(ct_cmd_drop, (cmd));
 }
 
 static void

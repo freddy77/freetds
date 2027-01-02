@@ -170,6 +170,9 @@ _ct_get_user_api_layer_error(int error)
 	case 36:
 		return "The result is truncated because the"
 		       " conversion/operation resulted in overflow.";
+	case 50:
+		return "The connection has been marked dead.";
+		break;
 	case 51:
 		return "Exactly one of context and connection must be non-NULL.";
 		break;
@@ -200,6 +203,12 @@ _ct_get_user_api_layer_error(int error)
 		break;
 	case 155:
 		return "This routine cannot be called when the command structure is idle.";
+		break;
+	case 156:
+		return "This routine cannot be called when a command has been initialized but not sent.";
+		break;
+	case 157:
+		return "This routine cannot be called until ct_results() has been called for the command that was sent to the server.";
 		break;
 	case 163:
 		return "This routine cannot be called until all fetchable results have been completely processed.";
@@ -361,6 +370,18 @@ ct_set_command_state(CS_COMMAND *cmd, CS_INT state)
 	cmd->command_state = state;
 
 	return CS_SUCCEED;
+}
+
+/**
+ * Mark a command as initialized and ready to be sent.
+ * Resetting results_state allows to distinguish it from a completed
+ * command, which is also in the ready state as it can be sent again.
+ */
+static void
+_ct_set_command_built(CS_COMMAND *cmd)
+{
+	cmd->results_state = _CS_RES_NONE;
+	ct_set_command_state(cmd, _CS_COMMAND_READY);
 }
 
 static const char *
@@ -1028,7 +1049,7 @@ ct_command(CS_COMMAND * cmd, CS_INT type, const CS_VOID * buffer, CS_INT buflen,
 				if (option == CS_MORE) {
 					ct_set_command_state(cmd, _CS_COMMAND_BUILDING);
 				} else {
-					ct_set_command_state(cmd, _CS_COMMAND_READY);
+					_ct_set_command_built(cmd);
 				}
 				break;
 			case _CS_COMMAND_BUILDING:
@@ -1040,7 +1061,7 @@ ct_command(CS_COMMAND * cmd, CS_INT type, const CS_VOID * buffer, CS_INT buflen,
 				if (option == CS_MORE) {
 					ct_set_command_state(cmd, _CS_COMMAND_BUILDING);
 				} else {
-					ct_set_command_state(cmd, _CS_COMMAND_READY);
+					_ct_set_command_built(cmd);
 				}
 				break;
 			}
@@ -1090,7 +1111,7 @@ ct_command(CS_COMMAND * cmd, CS_INT type, const CS_VOID * buffer, CS_INT buflen,
 		default:
 			return CS_FAIL;
 		}
-		ct_set_command_state(cmd, _CS_COMMAND_READY);
+		_ct_set_command_built(cmd);
 		break;
 		/* RPC code changes ends here */
 
@@ -1103,7 +1124,7 @@ ct_command(CS_COMMAND * cmd, CS_INT type, const CS_VOID * buffer, CS_INT buflen,
 		default:
 			return CS_FAIL;
 		}
-		ct_set_command_state(cmd, _CS_COMMAND_READY);
+		_ct_set_command_built(cmd);
 		break;
 
 	case CS_SEND_BULK_CMD:
@@ -1113,7 +1134,7 @@ ct_command(CS_COMMAND * cmd, CS_INT type, const CS_VOID * buffer, CS_INT buflen,
 		default:
 			return CS_FAIL;
 		}
-		ct_set_command_state(cmd, _CS_COMMAND_READY);
+		_ct_set_command_built(cmd);
 		break;
 
 	default:
@@ -2774,6 +2795,32 @@ _ct_cancel_cleanup(CS_COMMAND * cmd)
 
 }
 
+/**
+ * Check if the state of a command allows to describe its results.
+ * @return 0 if allowed or number of the error to report, same as SAP library
+ */
+static int
+_ct_describe_check_state(const CS_COMMAND *cmd)
+{
+	if (IS_TDSDEAD(cmd->con->tds_socket))
+		return 50;
+
+	switch (cmd->command_state) {
+	case _CS_COMMAND_IDLE:
+		return 155;
+	case _CS_COMMAND_BUILDING:
+		return 156;
+	case _CS_COMMAND_READY:
+		/* not sent or already completed */
+		return cmd->results_state == _CS_RES_NONE ? 156 : 155;
+	case _CS_COMMAND_SENT:
+		if (cmd->results_state == _CS_RES_NONE || cmd->results_state == _CS_RES_DESCRIBE_RESULT)
+			return 157;
+		break;
+	}
+	return 0;
+}
+
 CS_RETCODE
 ct_describe(CS_COMMAND * cmd, CS_INT item, CS_DATAFMT * datafmt_arg)
 {
@@ -2783,18 +2830,28 @@ ct_describe(CS_COMMAND * cmd, CS_INT item, CS_DATAFMT * datafmt_arg)
 	CS_DATAFMT_LARGE *datafmt;
 	CS_DATAFMT_LARGE datafmt_buf;
 	CS_INT status;
+	int error;
 
 	tdsdump_log(TDS_DBG_FUNC, "ct_describe(%p, %d, %p)\n", cmd, item, datafmt_arg);
 
 	if (!cmd->con || !cmd->con->tds_socket)
 		return CS_FAIL;
 
+	error = _ct_describe_check_state(cmd);
+	if (error) {
+		_ctclient_msg(NULL, cmd->con, "ct_describe()", 1, 1, 1, error, "");
+		return CS_FAIL;
+	}
+
 	datafmt = _ct_datafmt_conv_prepare(cmd->con->ctx, datafmt_arg, &datafmt_buf);
 	tds = cmd->con->tds_socket;
-	resinfo = tds->current_results;;
+	resinfo = tds->current_results;
 
-	if (item < 1 || item > resinfo->num_cols)
+	/* there could be no results, for instance for CS_CMD_SUCCEED */
+	if (!resinfo || item < 1 || item > resinfo->num_cols) {
+		_ctclient_msg(NULL, cmd->con, "ct_describe()", 1, 1, 1, 5, "%d, %s", item, "item");
 		return CS_FAIL;
+	}
 
 	curcol = resinfo->columns[item - 1];
 	/* name is always null terminated */
@@ -2803,7 +2860,7 @@ ct_describe(CS_COMMAND * cmd, CS_INT item, CS_DATAFMT * datafmt_arg)
 	/* need to turn the SYBxxx into a CS_xxx_TYPE */
 	datafmt->datatype = _ct_get_client_type(curcol, true);
 	if (datafmt->datatype == CS_ILLEGAL_TYPE) {
-		_ctclient_msg(NULL, cmd->con, "ct_describe", 1, 1, 1, 4,
+		_ctclient_msg(NULL, cmd->con, "ct_describe()", 1, 1, 1, 4,
 			      "%s, %s", "column type", tds_prtype(curcol->column_type));
 		return CS_FAIL;
 	}
@@ -3720,7 +3777,7 @@ ct_dynamic(CS_COMMAND * cmd, CS_INT type, CS_CHAR * id, CS_INT idlen, CS_CHAR * 
 	cmd->command_type = CS_DYNAMIC_CMD;
 	cmd->dynamic_cmd = type;
 
-	ct_set_command_state(cmd, _CS_COMMAND_READY);
+	_ct_set_command_built(cmd);
 	return CS_SUCCEED;
 }
 
@@ -4400,7 +4457,7 @@ ct_cursor(CS_COMMAND * cmd, CS_INT type, CS_CHAR * name, CS_INT namelen, CS_CHAR
 
 		tds_release_cursor(&cmd->cursor);
 		cmd->cursor = cursor;
-		ct_set_command_state(cmd, _CS_COMMAND_READY);
+		_ct_set_command_built(cmd);
 		return CS_SUCCEED;
 		break;
 
@@ -4424,7 +4481,7 @@ ct_cursor(CS_COMMAND * cmd, CS_INT type, CS_CHAR * name, CS_INT namelen, CS_CHAR
 			cursor->cursor_rows = option;
 			cursor->status.cursor_row = TDS_CURSOR_STATE_REQUESTED;
 
-			ct_set_command_state(cmd, _CS_COMMAND_READY);
+			_ct_set_command_built(cmd);
 			return CS_SUCCEED;
 		} else {
 			cursor->status.cursor_row  = TDS_CURSOR_STATE_UNACTIONED;
@@ -4453,7 +4510,7 @@ ct_cursor(CS_COMMAND * cmd, CS_INT type, CS_CHAR * name, CS_INT namelen, CS_CHAR
 			cursor->status.open  = TDS_CURSOR_STATE_REQUESTED;
 
 			return CS_SUCCEED;
-			ct_set_command_state(cmd, _CS_COMMAND_READY);
+			_ct_set_command_built(cmd);
 		} else {
 			cursor->status.open = TDS_CURSOR_STATE_UNACTIONED;
 			tdsdump_log(TDS_DBG_FUNC, "ct_cursor() : cursor not declared\n");
@@ -4483,7 +4540,7 @@ ct_cursor(CS_COMMAND * cmd, CS_INT type, CS_CHAR * name, CS_INT namelen, CS_CHAR
 		if (option == CS_DEALLOC) {
 			cursor->status.dealloc   = TDS_CURSOR_STATE_REQUESTED;
 		}
-		ct_set_command_state(cmd, _CS_COMMAND_READY);
+		_ct_set_command_built(cmd);
 		return CS_SUCCEED;
 
 	case CS_CURSOR_DEALLOC:
@@ -4500,7 +4557,7 @@ ct_cursor(CS_COMMAND * cmd, CS_INT type, CS_CHAR * name, CS_INT namelen, CS_CHAR
 			return CS_FAIL;
 		}
 		cursor->status.dealloc   = TDS_CURSOR_STATE_REQUESTED;
-		ct_set_command_state(cmd, _CS_COMMAND_READY);
+		_ct_set_command_built(cmd);
 		return CS_SUCCEED;
 
 	case CS_IMPLICIT_CURSOR:
